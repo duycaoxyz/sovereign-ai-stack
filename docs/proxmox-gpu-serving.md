@@ -27,5 +27,5 @@ Decode on modern LLMs is memory-bandwidth bound, while prefill hits the compute/
 ## Engine and slot routing
 
 - **Slot router (`llm-pool`):** Exposes a single OpenAI-compatible HTTP endpoint across containers, routing background subagents to idle slots while keeping interactive chat responsive.
-- **Engine diversity:** Benchmark `llama.cpp` (`rdna-boosts` + DFlash2/MTP), `hipfire` (Rust RDNA kernels, `mq4r`), and `Nib` (ROCm 7.2.4 + sparse pages + DSpark MTP) per model family. Single-card MoE decode ranges from 155 to 259 tok/s; dense 27B coding hits 85 to 124 tok/s with 2,243 tok/s prefill.
+- **Engine diversity:** Benchmark `llama.cpp` (`rdna-boosts` + DFlash2/MTP), `hipfire` (Rust RDNA kernels, `mq4r`), and `Nib` (ROCm 7.2.4 + sparse pages + DSpark MTP) per model family. Live dual-card inference runs **Qwen4-35B-A3B abliterated** (55.5B multimodal IQ4_XS across 48 GB VRAM); single-card MoE decode ranges from 155 to 259 tok/s and dense 27B coding hits 85 to 124 tok/s with 2,243 tok/s prefill.
 - **Card guard:** A lightweight systemd guard prevents ComfyUI media jobs from starting on a card currently serving a live LLM.
