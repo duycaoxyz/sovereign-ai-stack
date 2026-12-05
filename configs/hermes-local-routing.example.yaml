@@ -1,0 +1,27 @@
+# Sanitized Hermes agent routing example: local GPU primary + OpenRouter failover
+model:
+  default: local-llm
+  provider: custom
+  base_url: http://inference-node.local:8080/v1
+  api_key_env: LOCAL_LLM_API_KEY
+  context_length: 131072
+  max_tokens: 12288
+  # Disable Qwen-family thinking budget on short tool turns to avoid empty replies
+  chat_template_kwargs:
+    enable_thinking: false
+
+auxiliary:
+  compression:
+    base_url: http://inference-node.local:8085/v1
+    api_key_env: LOCAL_LLM_API_KEY
+  title_generation:
+    base_url: http://inference-node.local:8085/v1
+    api_key_env: LOCAL_LLM_API_KEY
+
+memory:
+  provider: local-files-rag
+  prefetch_min_cosine: 0.50
+
+search:
+  primary: self-hosted-search-stack
+  fallback: metered-neural-search

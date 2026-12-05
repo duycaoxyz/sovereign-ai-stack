@@ -1,0 +1,23 @@
+# Sanitized Caddy pattern: fail-closed private routes behind forward_auth
+# Prevents CDN edge caching of authenticated pages and blocks raw docs/secrets.
+http://app.example.com {
+	handle /auth/* {
+		reverse_proxy 127.0.0.1:5203
+	}
+
+	@protected path /private /private/* /portfolio /portfolio/*
+	forward_auth @protected 127.0.0.1:5203 {
+		uri /auth/verify
+	}
+
+	handle {
+		root * /srv/web/app
+		header /private/* Cache-Control "private, no-store"
+		header /portfolio* Cache-Control "private, no-store"
+
+		@blocked path *.md *.env *.py *.sh *.log
+		respond @blocked 404
+
+		file_server
+	}
+}
