@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Sovereign Stack Unit Tests
+        run: |
+          cd scripts
+          python3 -m unittest -v test_stack_tools.py
+      - name: Syntax Check Server Scripts
+        run: python3 -m py_compile server/hf-proxy.py server/llm-pool.py server/comfy-vram-first.py

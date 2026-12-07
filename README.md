@@ -25,6 +25,7 @@ Both AMD RX 7900 XTX cards run independent single-card replicas of `Qwen4-35B-A3
 - [`orchestration/agy-orchestrator.mjs`](orchestration/agy-orchestrator.mjs) — Persistent named-channel MCP bridge (`agy_ask`, `agy_channels`, `vm_brief`, `vm_search`) with single-writer locking so Hermes delegates multi-file engineering tasks to Antigravity without losing context.
 - [`scripts/hermes_agy_bridge.py`](scripts/hermes_agy_bridge.py) — Per-VM Telegram/Slack allowlist router dispatching interactive chat to Card A, parallel research to Card B `llm-pool`, and `/code` tasks to Antigravity.
 - [`scripts/vm_mcp_server.py`](scripts/vm_mcp_server.py) & [`scripts/mcp_security.py`](scripts/mcp_security.py) — Per-VM Streamable-HTTP Remote MCP server with RFC 9728 OAuth 2.1 discovery, PKCE S256 verification, `vm:read`/`vm:write` scopes, and symlink-resolved `realpath` secret denylists so team members connect Claude, Grokbot, or Gemini to their authorized VM.
+- [`scripts/agent_runtime_guard.py`](scripts/agent_runtime_guard.py) — Sandboxed async coding-agent runtime guard with hard concurrency caps, destructive/secret command denylist, and append-only JSONL audit logging.
 - [`scripts/bench_llama_depth.py`](scripts/bench_llama_depth.py) & [`scripts/gpu_pool_router.py`](scripts/gpu_pool_router.py) — Context-depth benchmark harness (short / 18K / 65K / 115K + parallel slots) and circuit-breaking GPU pool router.
 
 ```bash
