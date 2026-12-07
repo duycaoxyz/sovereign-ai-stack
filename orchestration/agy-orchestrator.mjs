@@ -114,7 +114,7 @@ export const AGY_ORCH_TOOLS = [
     description:
       'PREFERRED way to think or run multi-step work with Antigravity (agy) on this VM. ' +
       'Reuses a persistent named agy conversation (default channel: "orchestrator") instead of spawning a new session every time. ' +
-      'Pass a topic/initiative slug in `channel` (e.g. "menten", "fundraising") to keep a separate persistent agy session for that stream. ' +
+      'Pass a topic/initiative slug in `channel` (e.g. "infra", "web-app") to keep a separate persistent agy session for that stream. ' +
       'Returns immediately with job_id; poll agy_status for output.',
     inputSchema: {
       type: 'object',
