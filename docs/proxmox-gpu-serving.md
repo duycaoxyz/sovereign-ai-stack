@@ -11,7 +11,7 @@ How to serve local LLMs, embeddings, full-duplex voice, and diffusion models rel
   - **Card B (USB4, `:8082` + `llm-pool :8085` — Coding & Worker Pool):** 256K unified context (`-c 262144`), 3 slots, `q8_0` KV cache, `-ub 1024`, no vision, measuring **98-100 tok/s** short, **87 tok/s** at 65K, **80.5 tok/s** at 115K, and **2,618-2,718 tok/s** prefill. Dedicated to local `opencode` coding agents and parallel Hermes `delegate_task` subagents with zero interactive contention.
 - **Empirical deep-context finding:** Plain `rdna-boosts` beat mainline `llama.cpp` + DFlash2 speculative decoding at deep context (**80 tok/s vs 48-51 tok/s at 115K**) and prose consistency while freeing 1 to 2 GiB VRAM.
 - **Hot weight cache:** A dedicated USB4 SSD holds hot weights (165 GB+) and Python venv images. Direct reads measure **944 MB/s** against **107 MB/s** on network storage, cutting ComfyUI cold starts from 13+ minutes to ~2 minutes.
-- **Hardware roadmap:** Expanding with **4x Tenstorrent Blackhole p150a (128 GB)** for disaggregated prefill/sovereign alternatives plus an ordered **Mac Studio M5 Ultra 256 GB** (arriving Feb 2027, 192 GB usable memory cap for large local MLX builds).
+- **Hardware roadmap:** Expanding with **2x Tenstorrent Blackhole p150a (64 GB)** for disaggregated prefill/sovereign alternatives plus an ordered **Mac Studio M5 Ultra 256 GB** (arriving Feb 2027, 192 GB usable memory cap for large local MLX builds).
 
 ## Full-duplex local voice stack
 
