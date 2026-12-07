@@ -1,0 +1,23 @@
+# Sanitized systemd unit for Card B: Dedicated 3-Slot Coding & Subagent Worker Pool (RX 7900 XTX 24 GB)
+# Engine: stew675/llama.cpp rdna-boosts (commit 97fade1, ROCm 7.2.4 gfx1100)
+# Measured (2026-12-07): 98-100 tok/s short | 87.2 tok/s @ 65K | 80.5 tok/s @ 115K | 2,718 tok/s prefill
+[Unit]
+Description=llama-server Card B (Qwen4-35B-A3B IQ4_XS 256K 3-Slot Coding Pool)
+After=network.target
+
+[Service]
+Type=simple
+Environment=HIP_VISIBLE_DEVICES=1
+Environment=HSA_ENABLE_SDMA=0
+ExecStart=/opt/llama-rdna-boosts/bin/llama-server \
+  --model /mnt/hot-ssd/models/Qwen4-35B-A3B-Heretic-IQ4_XS.gguf \
+  --host 127.0.0.1 --port 11438 \
+  --ctx-size 262144 --parallel 3 --kv-unified \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --flash-attn on --lazy-mode auto --fit off \
+  -ngl 99 -b 2048 -ub 1024 -n 32768 --reasoning-effort off
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

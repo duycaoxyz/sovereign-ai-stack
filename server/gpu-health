@@ -1,0 +1,71 @@
+#!/bin/bash
+# Read-only health of GPU-HOST for the dev boxes (VM-A/101/102 over their gpu key: `gpu health`).
+# 2026-10-11 (the operator): ng-dev could not watch RAM during a two-card Wan run. This gives the numbers
+# without a shell. It prints counts and sizes only: no ComfyUI prompts or history, no llama logs,
+# and nothing about which box a job came from (see gpu-use-remote).
+#
+#   gpu-health            RAM, swap, both cards (VRAM, busy, temp), ComfyUI queue counts, lease
+#   gpu-health log a|b    ComfyUI load/OOM/timing lines from the last 30 min on that card
+#
+# Source: pve:/root/fleet-standard/gpu/server/gpu-health. Deploy only from there.
+set -uo pipefail
+
+SCHED_CONF=/etc/gpu-sched.json
+# Cards from gpu-sched's config (2026-10-15: card C appears once its PCI address is filled in there),
+# else the two built-in ones. Lines: name pci role port
+cards() {
+  python3 - "$SCHED_CONF" 2>/dev/null <<'PY' || printf 'a 0000:07:00.0 comfy 8188\nb 0000:6c:00.0 comfy 8190\n'
+import json, sys
+for n, c in json.load(open(sys.argv[1]))["cards"].items():
+    print(n, c.get("pci") or "-", c.get("role", "comfy"), c.get("port", 0))
+PY
+}
+card_dev() {  # pci -> sysfs device dir (DRM minors move, so match the PCI address)
+  local want="$1"
+  for d in /sys/class/drm/card[0-9]*; do
+    [ "$(basename "$(readlink -f "$d/device")")" = "$want" ] && { echo "$d/device"; return; }
+  done
+}
+
+case "${1:-}" in
+  log)
+    case "${2:-}" in a) u=comfyui ;; b) u=comfyui-video ;; *) echo "usage: gpu-health log a|b" >&2; exit 1 ;; esac
+    journalctl -u "$u" --since -30min --no-pager -o short-iso 2>/dev/null \
+      | grep -E 'loaded (completely|partially)|Requested to load|Prompt executed in|out of memory|OutOfMemory|HIP error|Killed|vram_first|Starting server|Device:' \
+      | sed -E 's/^([^ ]+) [^ ]+ [^:]+: /\1 /' | tail -40
+    exit 0 ;;
+  ""|status) ;;
+  *) echo "usage: gpu-health [log a|b]" >&2; exit 1 ;;
+esac
+
+echo "GPU-HOST $(date +%H:%M:%S)"
+free -g | awk 'NR==2{printf "  RAM   %sG used, %sG available of %sG (page cache %sG)\n",$3,$7,$2,$6} NR==3{printf "  swap  %sG used of %sG\n",$3,$2}'
+CARDS=$(cards)
+while read -r c pci role port; do
+  d=""; [ "$pci" != - ] && d=$(card_dev "$pci")
+  [ -n "$d" ] || { echo "  card ${c^^}: not present"; continue; }
+  used=$(( $(cat "$d/mem_info_vram_used") >> 20 )); tot=$(( $(cat "$d/mem_info_vram_total") >> 20 ))
+  t=$(cat "$d"/hwmon/hwmon*/temp2_input 2>/dev/null | head -1)
+  printf '  card %s  VRAM %5s / %s MiB  busy %3s%%  hotspot %sC\n' "${c^^}" "$used" "$tot" \
+    "$(cat "$d/gpu_busy_percent")" "${t:+$((t / 1000))}"
+done <<<"$CARDS"
+while read -r c pci role port; do
+  [ "$role" = comfy ] || continue
+  q=$(curl -s -m 3 "http://127.0.0.1:$port/queue" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin); print(len(d["queue_running"]),"running,",len(d["queue_pending"]),"pending")
+except Exception: print("down")' 2>/dev/null)
+  echo "  ComfyUI card ${c^^} :$port  ${q:-down}"
+done <<<"$CARDS"
+# gpu-sched (2026-10-15): tickets and queue length, no names
+if [ -x /usr/local/bin/gpu-sched ] && [ -f "$SCHED_CONF" ]; then
+  /usr/local/bin/gpu-sched --as "${GPU_HEALTH_CALLER:-local}" status 2>/dev/null \
+    | awk '/^GPU-HOST RAM:/{sub(/^GPU-HOST RAM: /,""); r=$0} /^queue:/{q=$2} END{if(r!="") printf "  gpu-sched  %s; %s waiting\n", r, q+0}'
+fi
+# Lease: name the holder only when it is the caller (GPU_HEALTH_CALLER, pinned by gpu-use-remote).
+if [ -f /run/gpu-use/lease ]; then
+  L_OWNER="" L_EXPIRES=0 L_NOTE=""; . /run/gpu-use/lease
+  if [ -n "$L_OWNER" ] && [ "$(date +%s)" -lt "$L_EXPIRES" ]; then
+    who="another box"; [ "$L_OWNER" = "${GPU_HEALTH_CALLER:-}" ] && who="you ($L_OWNER)${L_NOTE:+, $L_NOTE}"
+    echo "  lease held by $who until $(date -d @"$L_EXPIRES" +%H:%M)"
+  else echo "  lease free"; fi
+else echo "  lease free"; fi

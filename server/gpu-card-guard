@@ -1,0 +1,37 @@
+#!/bin/bash
+# gpu-card-guard UNIT: one owner per GPU-HOST card, enforced by systemd (2026-11-07).
+#
+# Since 2026-11-06 both 7900 XTX cards run hipfire (hipfire-a :8080, hipfire-b :8082). The older units
+# below still exist (disabled) and pin the same GPU UUIDs; before this guard only hipfire-a vs
+# llama-server and hipfire-b vs llama-27b-b had Conflicts=, so a boot-enabled tool, gpu-ctl,
+# card-b-rebind or a plain `systemctl start` could load a second model next to a 147k-context LLM.
+#
+# Every unit in the map gets the drop-in 90-card-owner.conf: ExecCondition=gpu-card-guard %N.
+#   - an EXCLUSIVE unit (an LLM, a ComfyUI, a duplex voice model) starts only when nothing else of its card runs.
+#   - a TOOL unit (STT, TTS, faceid, OCR, embeddings) starts only when no exclusive unit of its card runs;
+#     tools may share a card with each other (the old card-C tools mode).
+# ExecCondition (not ExecStartPre) so a refusal skips the start without tripping Restart= loops.
+# To hand a card over: gpu ctl stop hipfire-a (or llama-server), then start the other unit.
+# Conflicts= is deliberately NOT used: it would silently stop the running owner instead of refusing.
+#
+# Card A = Sapphire GPU-ec8c2071ce42073e on OCuLink (pve 07:00.0; was "card C" before 2026-11-04).
+# Card B = XFX GPU-6b39429f5c73b427 on USB4 (pve 6c:00.0).
+# Source: pve:/root/fleet-standard/gpu/server/gpu-card-guard. Keep CARD_A/CARD_B in step with gpu-ctl.
+set -u
+CARD_A="hipfire-a llama-inkling-a llama-server llama-c llama-voice-c comfyui-c card-c-tools faceid gpu-host-stt gpu-host-tts gpu-host-ocr gpu-host-embed gpu-host-music"
+CARD_B="hipfire-b llama-inkling-b llama-b llama-27b-b llama-nemo-b llama-lfm3-b gpu-host-embed-b comfyui-video moshi minicpm-o-worker"
+TOOLS="card-c-tools faceid gpu-host-stt gpu-host-tts gpu-host-ocr gpu-host-embed gpu-host-music"
+
+me="${1:?usage: gpu-card-guard UNIT}"; me="${me%.service}"
+case " $CARD_A " in *" $me "*) list=$CARD_A; card=A ;; *)
+case " $CARD_B " in *" $me "*) list=$CARD_B; card=B ;; *) exit 0 ;; esac ;; esac
+is_tool() { case " $TOOLS " in *" $1 "*) return 0 ;; esac; return 1; }
+
+refuse() { echo "gpu-card-guard: $*" >&2; logger -t gpu-card-guard -- "refused $me: $*"; exit 1; }
+
+for u in $list; do
+  [ "$u" = "$me" ] && continue
+  is_tool "$me" && is_tool "$u" && continue      # tools share a card with each other
+  systemctl is-active --quiet "$u" && refuse "card $card is held by $u; stop it first (gpu ctl stop $u, or gpu ctl free ${card,,})"
+done
+exit 0

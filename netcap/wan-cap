@@ -1,0 +1,54 @@
+#!/bin/bash
+# wan-cap (pve, 2026-11-21, the operator: "cap downloads ... to only 70%, raised to 75% on 2026-11-21 ... it normally eats up the entire wifi bandwidth and
+# prevents me from accessing via SSH"). Caps internet DOWNLOADS into every guest at PCT% of the line, whatever tool
+# downloads (hf, curl, apt, docker, git). Method: an htb on the host side of each guest link (veth*/tap* on vmbr0, the
+# traffic pve sends INTO the guest). Uncapped class: LAN 192.168/16, 10/8, 172.16/12, tailnet 100.64/10, IPv6 ULA and
+# link-local. Each guest gets its own cap, so two guests downloading at once can together exceed it.
+# Rejected 2026-11-21: one shared cap via ifb on nic0 ingress. Measured: router ping 2 ms -> 170 ms and the download
+# fell to 55 Mbit/s against a 184 target, so LAN traffic queued behind it. Do not retry without testing off-hours.
+# Usage: wan-cap apply|stop|status. Config: /etc/default/wan-cap. Timer: wan-cap.timer (every minute, idempotent).
+# Per-guest override (2026-11-21, the operator: "for this download can you cap to 50% only"): PCT_<vmid>=50 in the config.
+set -eu
+. /etc/default/wan-cap
+RATE=$(( LINE_MBIT * PCT / 100 ))
+rate_of() { local id; id=$(echo "$1" | sed -E 's/^(veth|tap)([0-9]+)i.*/\2/'); local v="PCT_$id"; echo $(( LINE_MBIT * ${!v:-$PCT} / 100 )); }
+links() { ip -o link show master vmbr0 | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^(veth|tap)[0-9]+i[0-9]+$' || true; }
+capped() { tc class show dev "$1" 2>/dev/null | grep -q "1:20 .*rate $(rate_of "$1")Mbit " && leaf_ok "$1"; }
+# Leaf queue is sfq, never fq_codel (2026-11-21): on kernel 7.0.6-2-pve every packet fq_codel dropped under this htb
+# on a veth was never freed (skbuff_head_cache grew 1:1 with fq_codel drops; ~50 GB leaked, pve near OOM). Same test
+# with sfq: 74 retained for ~90k drops. Do not switch back to fq_codel without repeating that test.
+leaf_ok() { tc qdisc show dev "$1" 2>/dev/null | grep -q "qdisc sfq 20: parent 1:20"; }
+set_leaf() { leaf_ok "$1" && return; tc qdisc del dev "$1" parent 1:20 handle 20: 2>/dev/null || true; tc qdisc add dev "$1" parent 1:20 handle 20: sfq perturb 10; }
+cap() {
+  local d=$1 RATE; RATE=$(rate_of "$1")
+  if tc qdisc show dev "$d" 2>/dev/null | grep -q "htb 1: root"; then  # already shaped: only change the rate
+    tc class change dev "$d" parent 1: classid 1:20 htb rate "${RATE}mbit" ceil "${RATE}mbit"
+    set_leaf "$d"
+    logger -t wan-cap "$d: internet downloads now capped at ${RATE} Mbit/s"; return
+  fi
+  tc qdisc replace dev "$d" root handle 1: htb default 20 r2q 2000
+  tc class replace dev "$d" parent 1: classid 1:10 htb rate 10gbit
+  tc class replace dev "$d" parent 1: classid 1:20 htb rate "${RATE}mbit" ceil "${RATE}mbit"
+  set_leaf "$d"
+  for n in 192.0.2.99/16 10.0.0.0/8 172.16.0.0/12 198.51.100.10/10; do
+    tc filter add dev "$d" parent 1: protocol ip prio 1 u32 match ip src "$n" flowid 1:10
+  done
+  for n in fe80::/10 fc00::/7; do
+    tc filter add dev "$d" parent 1: protocol ipv6 prio 2 u32 match ip6 src "$n" flowid 1:10
+  done
+  logger -t wan-cap "$d: internet downloads capped at ${RATE} Mbit/s"
+}
+case "${1:-status}" in
+  apply|start)
+    for d in $(links); do capped "$d" || { cap "$d" 2>/dev/null; echo "wan-cap: $d capped at $(rate_of "$d") Mbit/s"; }; done ;;
+  stop)
+    for d in $(links); do tc qdisc del dev "$d" root 2>/dev/null || true; done; echo "wan-cap: off" ;;
+  status)
+    echo "wan-cap: ${RATE} Mbit/s per guest (${PCT}% of ${LINE_MBIT})"
+    for d in $(links); do
+      if capped "$d"; then s=on; else s=OFF; fi
+      sent=$(tc -s class show dev "$d" 2>/dev/null | awk '/^class htb 1:20/{f=1} f&&/Sent/{print $2; exit}')
+      echo "  $d $s $(rate_of "$d") Mbit/s, internet bytes ${sent:-0}"
+    done ;;
+  *) echo "usage: wan-cap apply|stop|status" >&2; exit 2 ;;
+esac
