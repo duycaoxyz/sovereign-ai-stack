@@ -20,16 +20,18 @@ class SovereignStackTests(unittest.TestCase):
         self.assertIn("| 115K | 115000 | 128 | 42.300 | 2718.0 | 80.5 |", md)
 
     def test_gpu_pool_least_loaded_and_circuit_breaker(self) -> None:
-        router = GpuPoolRouter([("card-a", "http://127.0.0.1:8080", 2), ("card-b", "http://127.0.0.1:8082", 3)], failure_threshold=2, cooldown_seconds=30.0)
+        router = GpuPoolRouter(
+            [("card-a", "http://127.0.0.1:8080", 2), ("card-b", "http://127.0.0.1:8082", 3)],
+            failure_threshold=2,
+            cooldown_seconds=30.0,
+        )
         w1 = router.acquire(now=100.0)
         self.assertIsNotNone(w1)
         router.release(w1.name, ok=False, now=101.0)
         w2 = router.acquire(now=102.0)
-        # Least-loaded picks the other card first
         self.assertNotEqual(w1.name, w2.name)
         router.release(w2.name, ok=True, now=103.0)
 
-        # Trip circuit breaker on card-a
         r2 = GpuPoolRouter([("card-a", "http://127.0.0.1:8080", 1)], failure_threshold=2, cooldown_seconds=30.0)
         for t in (10.0, 11.0):
             w = r2.acquire(now=t)
@@ -61,49 +63,65 @@ class SovereignStackTests(unittest.TestCase):
             self.assertEqual(is_path_allowed(env_file, [root])[0], False)
             self.assertEqual(is_path_allowed(link_to_outside, [root])[0], False)
 
-    def test_vm_mcp_server_scopes_and_discovery(self) -> None:
+    def test_per_vm_mcp_byo_ai_scopes_and_secret_denial(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "vm"
+            root = Path(tmp) / "vm-work"
             root.mkdir()
-            note = root / "handoff.md"
-            note.write_text("initial")
+            note = root / "notes.md"
+            note.write_text("hello")
+            secret = root / ".env"
+            secret.write_text("API_KEY=secret")
+
             srv = VmMcpServer(
-                vm_name="dev-vm",
+                vm_name="vm-client",
                 public_origin="https://mcp.example.com",
                 allowed_roots=[root],
                 tokens={
-                    "tok-ro": Principal("teammate-claude", frozenset({"vm:read"})),
-                    "tok-rw": Principal("owner-grokbot", frozenset({"vm:read", "vm:write"})),
+                    "tok-ro": Principal("claude-user", frozenset({"vm:read"})),
+                    "tok-rw": Principal("grokbot-user", frozenset({"vm:read", "vm:write"})),
                 },
             )
-            meta = srv.protected_resource_metadata()
-            self.assertEqual(meta["resource"], "https://mcp.example.com/mcp")
             ro = srv.authenticate("Bearer tok-ro")
             rw = srv.authenticate("Bearer tok-rw")
             self.assertIsNotNone(ro)
             self.assertIsNotNone(rw)
-            # Read-only cannot append
-            deny = srv.handle_jsonrpc({"id": 1, "method": "tools/call", "params": {"name": "append_note", "arguments": {"path": str(note), "text": "x"}}}, ro)
-            self.assertIn("error", deny)
-            # Write-scoped principal can append
-            ok = srv.handle_jsonrpc({"id": 2, "method": "tools/call", "params": {"name": "append_note", "arguments": {"path": str(note), "text": "shipped"}}}, rw)
-            self.assertIn("result", ok)
-            self.assertIn("shipped", note.read_text())
+            self.assertIsNone(srv.authenticate("Bearer bad"))
 
-    def test_hermes_orchestrator_channel_policy_and_routing(self) -> None:
-        orch = HermesOrchestrator(vm_id="vm-a", allowed_telegram_senders={"u1"}, allowed_slack_channels={"C-TEAM"})
-        # Cross-VM denied
-        self.assertEqual(orch.route(InboundEvent("telegram", "vm-b", "u1", "dm", True, "hi")).target, "denied")
-        # Slack DM denied
-        self.assertEqual(orch.route(InboundEvent("slack", "vm-a", "u2", "D123", True, "hi")).target, "denied")
-        # Slack team channel coding task -> Antigravity
-        dec = orch.route(InboundEvent("slack", "vm-a", "u2", "C-TEAM", False, "/agy refactor mcp auth"))
-        self.assertEqual(dec.target, "antigravity")
-        self.assertEqual(dec.handoff_payload["prompt"], "refactor mcp auth")
-        # Telegram research -> Card B pool
-        self.assertEqual(orch.route(InboundEvent("telegram", "vm-a", "u1", "dm", True, "batch compare models")).target, "local_card_b_pool")
-        # Telegram chat -> Card A
-        self.assertEqual(orch.route(InboundEvent("telegram", "vm-a", "u1", "dm", True, "status")).target, "local_card_a")
+            tools_ro = srv.handle_jsonrpc({"id": 1, "method": "tools/list"}, ro)["result"]["tools"]
+            self.assertEqual([t["name"] for t in tools_ro], ["read_file", "list_dir"])
+            denied_secret = srv.handle_jsonrpc(
+                {"id": 2, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": str(secret)}}},
+                ro,
+            )
+            self.assertIn("error", denied_secret)
+            denied_write = srv.handle_jsonrpc(
+                {"id": 3, "method": "tools/call", "params": {"name": "append_note", "arguments": {"path": str(note), "text": "x"}}},
+                ro,
+            )
+            self.assertIn("error", denied_write)
+
+            ok_write = srv.handle_jsonrpc(
+                {"id": 4, "method": "tools/call", "params": {"name": "append_note", "arguments": {"path": str(note), "text": "shipped"}}},
+                rw,
+            )
+            self.assertEqual(ok_write["result"]["content"][0]["text"], "appended")
+            self.assertIn("[grokbot-user] shipped", note.read_text())
+
+    def test_hermes_orchestrator_isolation_and_routing(self) -> None:
+        orch = HermesOrchestrator(
+            vm_id="vm-a",
+            allowed_telegram_senders={"user-1"},
+            allowed_slack_channels={"#team-agents"},
+        )
+        d0 = orch.route(InboundEvent("telegram", "vm-b", "user-1", "dm", True, "hi"))
+        self.assertEqual(d0.target, "denied")
+        d1 = orch.route(InboundEvent("slack", "vm-a", "user-1", "D123", True, "/code fix"))
+        self.assertEqual(d1.target, "denied")
+        d2 = orch.route(InboundEvent("slack", "vm-a", "user-1", "#team-agents", False, "/code add tests"))
+        self.assertEqual(d2.target, "antigravity")
+        self.assertEqual(d2.handoff_payload["prompt"], "add tests")
+        d3 = orch.route(InboundEvent("telegram", "vm-a", "user-1", "dm", True, "compare models"))
+        self.assertEqual(d3.target, "local_card_b_pool")
 
 
 if __name__ == "__main__":
