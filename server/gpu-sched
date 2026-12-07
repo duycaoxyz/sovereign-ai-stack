@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""gpu-sched: one queue for the ComfyUI cards on GPU-HOST, with a RAM budget.
+
+Built 2026-10-15 (the operator: "plan and build that scheduler now, so it's ready before the third card
+arrives"). The boxes (VM-A vm-product, VM-B xyz, VM-C vm-client) ask for a card per
+job instead of leasing the whole of GPU-HOST. A ticket is one card for one job; the job then talks to
+that card's ComfyUI as before.
+
+  gpu-sched ask KIND [--card a|b|c] [--prio chat|normal|batch] [--wait SEC] [--max MIN]
+                     [--note TEXT] [--token TOKEN]
+        wait for a card and print `ticket=ID card=X host=H:PORT kind=KIND`. Exit 2 = still
+        queued when --wait ran out (ask again with the same --token to keep your place),
+        3 = another box holds the old whole-GPU-HOST gpu-use lease, 5 = LLM-only mode, 1 = error.
+  gpu-sched renew ID       heartbeat; a ticket not renewed for 180 s is dropped
+  gpu-sched done ID        give the card back
+  gpu-sched status         cards, RAM booked vs budget, queue
+  gpu-sched kinds          job kinds and their RAM figures
+
+Options: --as NAME (who is asking; set by gpu-use-remote, never by the client).
+
+How a card is picked: highest priority first (chat, normal, batch), then oldest. A card is free
+when it is present, its ComfyUI answers, it has no ticket and its ComfyUI queue is empty (work sent
+without a ticket counts as busy). A job is admitted when
+    max(RAM booked by tickets, GPU-HOST anon now) + the job's load figure <= ram_budget_gb.
+Card roles: since 2026-11-07 a card's role follows what runs on it. cards.X.service is the LLM that owns
+the card (hipfire-a, hipfire-b): while it is active the card is "llm" and never gets a ticket; once
+`gpu ctl stop hipfire-X` frees it, the card is "comfy" and gets tickets when its ComfyUI (cards.X.port)
+answers. A fixed cards.X.role ("llm", "tools") still wins when set.
+A ticket books its `load` figure for its first load_s seconds and its `run` figure after that, so
+two big model loads never overlap past the budget. When the oldest high-priority job is waiting on
+RAM, later jobs may only jump ahead if they are short (stills, restore) and it has waited less than
+backfill_max_wait_s. It never starts or stops a service: that stays with gpu-ctl.
+
+State: /run/gpu-sched/state.json (lock /run/gpu-sched/lock). Log: journald tag gpu-sched, and one
+JSON line per finished ticket in /var/log/gpu-sched.jsonl with the GPU-HOST anon peak seen during it,
+for tuning the RAM figures in /etc/gpu-sched.json.
+
+Source: pve:/root/fleet-standard/gpu/server/gpu-sched. Deploy only from there.
+"""
+import fcntl
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import urllib.request
+
+CONF = os.environ.get("GPU_SCHED_CONF", "/etc/gpu-sched.json")
+RUN = os.environ.get("GPU_SCHED_RUN", "/run/gpu-sched")
+USAGE_LOG = os.environ.get("GPU_SCHED_LOG", "/var/log/gpu-sched.jsonl")
+FAKE = os.environ.get("GPU_SCHED_FAKE")  # tests: JSON file with present/up/queue/anon_gb/lease/llm_only
+LEASE = "/run/gpu-use/lease"
+LLM_ONLY = "/etc/gpu-use.llm-only"
+PRIOS = {"chat": 0, "normal": 1, "batch": 2}
+HEARTBEAT_S = 180      # ticket dropped when not renewed for this long
+WAITER_STALE_S = 12    # a queued ask that stopped polling loses its place
+POLL_S = 3
+MAX_WAIT_S = 1800
+MAX_MAX_MIN = 480
+
+AS = "local"
+
+
+def log(msg):
+    subprocess.run(["logger", "-t", "gpu-sched", "--", f"{AS}: {msg}"], check=False)
+
+
+def die(msg, code=1):
+    print(f"gpu-sched: {msg}", file=sys.stderr)
+    log(f"REFUSED/FAILED: {msg}")
+    sys.exit(code)
+
+
+def conf():
+    with open(CONF) as f:
+        return json.load(f)
+
+
+# ---------- probes (replaced by GPU_SCHED_FAKE in tests) ----------
+
+def fake():
+    with open(FAKE) as f:
+        return json.load(f)
+
+
+def card_present(card):
+    if FAKE:
+        return card["_name"] in fake().get("present", [])
+    want = card.get("pci")
+    if not want:
+        return False
+    for d in os.listdir("/sys/class/drm"):
+        if not re.fullmatch(r"card\d+", d):
+            continue
+        try:
+            if os.path.basename(os.path.realpath(f"/sys/class/drm/{d}/device")) == want:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def comfy_queue(port, name):
+    """-> (running, pending) or None when ComfyUI does not answer."""
+    if FAKE:
+        f = fake()
+        if name not in f.get("up", []):
+            return None
+        q = f.get("queue", {}).get(name, [0, 0])
+        return q[0], q[1]
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/queue", timeout=3) as r:
+            q = json.load(r)
+        return len(q.get("queue_running", [])), len(q.get("queue_pending", []))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def service_active(unit, name):
+    if FAKE:
+        return name in fake().get("llm", [])
+    if not unit:
+        return False
+    return subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False).returncode == 0
+
+
+def anon_gb():
+    """GPU-HOST anonymous RAM now (cgroup root inside the container)."""
+    if FAKE:
+        return float(fake().get("anon_gb", 0))
+    try:
+        with open("/sys/fs/cgroup/memory.stat") as f:
+            for line in f:
+                if line.startswith("anon "):
+                    return int(line.split()[1]) / 2**30
+    except OSError:
+        pass
+    return 0.0
+
+
+def lease_holder():
+    """Owner of a live whole-GPU-HOST gpu-use lease, or None."""
+    if FAKE:
+        return fake().get("lease")
+    try:
+        vals = {}
+        with open(LEASE) as f:
+            for line in f:
+                m = re.match(r'^(L_[A-Z]+)=["\']?(.*?)["\']?\s*$', line)
+                if m:
+                    vals[m.group(1)] = m.group(2)
+        if vals.get("L_OWNER") and int(vals.get("L_EXPIRES", "0") or 0) > time.time():
+            return vals["L_OWNER"]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def llm_only():
+    if FAKE:
+        return bool(fake().get("llm_only"))
+    return os.path.exists(LLM_ONLY)
+
+
+def role(card, name):
+    """llm | comfy | tools. A fixed role in the config wins; otherwise the card is "llm" while its
+    LLM service (hipfire-X) is active and "comfy" when it is not (2026-11-07)."""
+    if card.get("role"):
+        return card["role"]
+    return "llm" if owner(card, name) else "comfy"
+
+
+def owner(card, name):
+    """The active LLM unit of a card (cards.X.service, a space-separated list), or None."""
+    for u in (card.get("service") or "").split():
+        if service_active(u, name):
+            return u
+    return None
+
+
+# ---------- state ----------
+
+class State:
+    def __enter__(self):
+        os.makedirs(RUN, exist_ok=True)
+        self.lockf = open(os.path.join(RUN, "lock"), "w")
+        fcntl.flock(self.lockf, fcntl.LOCK_EX)
+        self.path = os.path.join(RUN, "state.json")
+        try:
+            with open(self.path) as f:
+                self.d = json.load(f)
+        except (OSError, ValueError):
+            self.d = {}
+        self.d.setdefault("tickets", {})
+        self.d.setdefault("waiters", {})
+        return self
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.d, f, indent=1)
+        os.replace(tmp, self.path)
+
+    def __exit__(self, *a):
+        self.save()
+        fcntl.flock(self.lockf, fcntl.LOCK_UN)
+        self.lockf.close()
+
+
+def usage_line(t, why, now):
+    rec = {"ts": int(now), "ticket": t["id"], "owner": t["owner"], "kind": t["kind"], "card": t["card"],
+           "prio": t["prio"], "secs": int(now - t["granted"]), "peak_anon_gb": round(t.get("peak", 0), 1),
+           "anon_at_grant_gb": round(t.get("anon0", 0), 1), "end": why}
+    try:
+        with open(USAGE_LOG, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+
+
+def reap(st, now):
+    for tid, t in list(st.d["tickets"].items()):
+        why = None
+        if now - t["seen"] > HEARTBEAT_S:
+            why = "no heartbeat"
+        elif now > t["hard_end"]:
+            why = "max time"
+        if why:
+            log(f"drop ticket {tid} ({t['owner']} {t['kind']} card {t['card']}): {why}")
+            usage_line(t, why, now)
+            del st.d["tickets"][tid]
+    for wid, w in list(st.d["waiters"].items()):
+        if now - w["seen"] > WAITER_STALE_S:
+            del st.d["waiters"][wid]
+
+
+def booked(c, st, now):
+    """RAM the tickets and standing LLM cards have booked, in GB."""
+    total = 0.0
+    for t in st.d["tickets"].values():
+        k = c["kinds"][t["kind"]]
+        total += k["load"] if now - t["granted"] < k["load_s"] else k["run"]
+    for name, card in c["cards"].items():
+        if role(card, name) == "llm" and card_present(dict(card, _name=name)) and owner(card, name):
+            total += card.get("ram_gb", 0)
+    return total
+
+
+def card_free(c, st, name):
+    """-> None when free, else a reason."""
+    card = dict(c["cards"][name], _name=name)
+    r = role(card, name)
+    if r != "comfy":
+        return f"card {name} is a {r} card" + (f" ({owner(card, name)} owns it)" if r == "llm" and owner(card, name) else "")
+    if not card_present(card):
+        return f"card {name} is not present"
+    if any(t["card"] == name for t in st.d["tickets"].values()):
+        return f"card {name} has a ticket"
+    q = comfy_queue(card["port"], name)
+    if q is None:
+        return f"card {name} ComfyUI :{card['port']} is down"
+    if q != (0, 0):
+        return f"card {name} ComfyUI has untracked work ({q[0]} running, {q[1]} pending)"
+    return None
+
+
+def schedule(c, st, now, caller=None):
+    """Walk the queue in priority order and hand out cards on paper. Only `caller` (the waiter
+    whose own ask is polling right now) gets a real ticket, so a card never goes to a box that has
+    stopped asking; waiters ahead of it still keep the cards and RAM they would get."""
+    budget = c["ram_budget_gb"]
+    anon = anon_gb()
+    ram = max(booked(c, st, now), anon)
+    taken = set()
+    order = sorted(st.d["waiters"].values(), key=lambda w: (PRIOS[w["prio"]], w["since"]))
+    blocked = None  # oldest high-priority waiter stuck on RAM
+    for w in order:
+        k = c["kinds"][w["kind"]]
+        if blocked is not None:
+            if not k.get("short") or now - blocked["since"] > c.get("backfill_max_wait_s", 600):
+                w["why"] = "behind a job waiting for RAM"
+                continue
+        cards = [w["card"]] if w.get("card") else k["prefer"]
+        free = [n for n in cards if n in c["cards"] and n not in taken and card_free(c, st, n) is None]
+        if not free:
+            w["why"] = "no free card"
+            continue
+        if ram + k["load"] > budget:
+            w["why"] = f"RAM: would reach {ram + k['load']:.0f} of {budget} GB"
+            if blocked is None:
+                blocked = w
+            continue
+        card = free[0]
+        taken.add(card)
+        ram += k["load"]
+        if w["wid"] != caller:
+            w["why"] = f"next in line for card {card}"
+            continue
+        tid = secrets.token_hex(4)
+        st.d["tickets"][tid] = {
+            "id": tid, "owner": w["owner"], "kind": w["kind"], "card": card, "prio": w["prio"],
+            "note": w.get("note", ""), "granted": now, "seen": now, "anon0": anon, "peak": anon,
+            "hard_end": now + w["max_min"] * 60, "token": w["token"],
+        }
+        del st.d["waiters"][w["wid"]]
+        log(f"grant ticket {tid}: {w['kind']} on card {card} prio {w['prio']}"
+            f"{' (' + w['note'] + ')' if w.get('note') else ''}, RAM booked {ram:.0f}/{budget} GB")
+
+
+# ---------- verbs ----------
+
+def opt(args, name, default=None, pattern=None):
+    if name in args:
+        i = args.index(name)
+        if i + 1 >= len(args):
+            die(f"{name} needs a value")
+        v = args[i + 1]
+        del args[i:i + 2]
+        if pattern and not re.fullmatch(pattern, v):
+            die(f"bad value for {name}: {v}")
+        return v
+    return default
+
+
+def host_of(c, card):
+    return f"{c['host']}:{c['cards'][card]['port']}"
+
+
+def ask(args):
+    c = conf()
+    card = opt(args, "--card", None, r"[a-z]")
+    prio = opt(args, "--prio", "normal", "chat|normal|batch")
+    wait = int(opt(args, "--wait", "0", r"\d{1,5}"))
+    max_min = int(opt(args, "--max", "240", r"\d{1,3}"))
+    note = opt(args, "--note", "", r"[A-Za-z0-9._:/-]{1,60}")
+    token = opt(args, "--token", None, r"[A-Za-z0-9]{6,32}") or secrets.token_hex(6)
+    if len(args) != 1:
+        die("usage: ask KIND [--card X] [--prio chat|normal|batch] [--wait SEC] [--max MIN] [--note T] [--token T]")
+    kind = args[0]
+    if kind not in c["kinds"]:
+        die(f"unknown kind {kind}; one of: {' '.join(c['kinds'])}")
+    if card and card not in c["cards"]:
+        die(f"unknown card {card}; one of: {' '.join(c['cards'])}")
+    if card and role(c["cards"][card], card) != "comfy":
+        svc = owner(c["cards"][card], card)
+        hint = f"; `gpu ctl stop {svc}` hands it to ComfyUI (ask the operator: it is a chat lane)" if svc else ""
+        die(f"card {card} is a {role(c['cards'][card], card)} card, not a ComfyUI card{hint}")
+    wait = min(wait, MAX_WAIT_S)
+    max_min = max(1, min(max_min, MAX_MAX_MIN))
+    wid = f"{AS}:{token}"
+    deadline = time.time() + wait
+    while True:
+        with State() as st:
+            # 2026-11-07: read the lease and the mode under the state lock, every poll. gpu-use takes this
+            # same lock while it checks tickets and writes its lease, so neither side can grant past the other.
+            if llm_only():
+                st.d["waiters"].pop(wid, None)
+                die(f"GPU-HOST is in LLM-only mode ({LLM_ONLY}); no ComfyUI jobs", 5)
+            holder = lease_holder()
+            now = time.time()
+            reap(st, now)
+            # already granted to this token (a retry after a dropped connection)?
+            for t in st.d["tickets"].values():
+                if t["owner"] == AS and t.get("token") == token:
+                    print(f"ticket={t['id']} card={t['card']} host={host_of(c, t['card'])} kind={t['kind']}")
+                    return 0
+            if holder and holder != AS:
+                # answered at once: callers fall back to their pre-queue behaviour or retry later
+                st.d["waiters"].pop(wid, None)
+                die("another box holds the whole-GPU-HOST gpu-use lease; ask again later", 3)
+            else:
+                w = st.d["waiters"].get(wid)
+                if w is None:
+                    w = st.d["waiters"][wid] = {"wid": wid, "owner": AS, "token": token, "kind": kind,
+                                                "card": card, "prio": prio, "since": now, "note": note,
+                                                "max_min": max_min}
+                w["seen"] = now
+                schedule(c, st, now, caller=wid)
+                for t in st.d["tickets"].values():
+                    if t["owner"] == AS and t.get("token") == token:
+                        print(f"ticket={t['id']} card={t['card']} host={host_of(c, t['card'])} kind={t['kind']}")
+                        return 0
+                if time.time() >= deadline:
+                    pos = sorted(st.d["waiters"].values(),
+                                 key=lambda x: (PRIOS[x["prio"]], x["since"])).index(w) + 1
+                    print(f"queued token={token} position={pos} why={w.get('why', 'waiting').replace(' ', '_')}")
+                    return 2
+        time.sleep(POLL_S)
+
+
+def renew(args):
+    if len(args) != 1 or not re.fullmatch(r"[0-9a-f]{8}", args[0]):
+        die("usage: renew TICKET")
+    with State() as st:
+        now = time.time()
+        reap(st, now)
+        t = st.d["tickets"].get(args[0])
+        if not t or t["owner"] != AS:
+            die(f"no live ticket {args[0]} for {AS}", 4)
+        t["seen"] = now
+        t["peak"] = max(t.get("peak", 0), anon_gb())
+    print(f"renewed ticket={args[0]}")
+    return 0
+
+
+def done(args):
+    if len(args) != 1 or not re.fullmatch(r"[0-9a-f]{8}", args[0]):
+        die("usage: done TICKET")
+    with State() as st:
+        now = time.time()
+        t = st.d["tickets"].get(args[0])
+        if not t or t["owner"] != AS:
+            print(f"ticket {args[0]} already gone")
+            return 0
+        t["peak"] = max(t.get("peak", 0), anon_gb())
+        usage_line(t, "done", now)
+        del st.d["tickets"][args[0]]
+        log(f"done ticket {args[0]} ({t['kind']} card {t['card']}, {int(now - t['granted'])} s)")
+    print(f"released ticket={args[0]}")
+    return 0
+
+
+def status(_args):
+    c = conf()
+    with State() as st:
+        now = time.time()
+        reap(st, now)
+        schedule(c, st, now)  # fills in each waiter's reason; grants nothing
+        b, a = booked(c, st, now), anon_gb()
+        print(f"GPU-HOST RAM: booked {b:.0f} GB, anon now {a:.0f} GB, budget {c['ram_budget_gb']} GB")
+        for name, card in c["cards"].items():
+            cd = dict(card, _name=name)
+            r = role(card, name)
+            line = f"  card {name.upper()} ({card['label']}, {r} :{card.get('llm_port', card['port']) if r == 'llm' else card['port']})"
+            if not card_present(cd):
+                print(f"{line}  not present")
+                continue
+            if r == "llm":
+                print(f"{line}  {owner(card, name) or card.get('service')} {'up' if owner(card, name) else 'down'}")
+                continue
+            if r == "tools":
+                print(f"  card {name.upper()} ({card['label']}, tools)  tools mode: STT/TTS/faceid resident, no ComfyUI jobs"
+                      " (`gpu ctl burst on` for two-card runs)")
+                continue
+            t = next((t for t in st.d["tickets"].values() if t["card"] == name), None)
+            if t:
+                who = "you" if t["owner"] == AS else "another box"
+                print(f"{line}  {t['kind']} for {who}, {int(now - t['granted'])} s"
+                      f"{', ' + t['note'] if t['owner'] == AS and t['note'] else ''}")
+            else:
+                why = card_free(c, st, name)
+                print(f"{line}  {'free' if why is None else why.split(': ', 1)[-1].replace(f'card {name} ', '')}")
+        ws = sorted(st.d["waiters"].values(), key=lambda x: (PRIOS[x["prio"]], x["since"]))
+        print(f"queue: {len(ws)} waiting")
+        for i, w in enumerate(ws, 1):
+            who = "you" if w["owner"] == AS else "another box"
+            print(f"  {i}. {w['kind']} ({w['prio']}) for {who}, {int(now - w['since'])} s: {w.get('why', 'waiting')}")
+        holder = lease_holder()
+        if holder:
+            print(f"old whole-GPU-HOST lease: held by {'you' if holder == AS else 'another box'} (blocks every card)")
+        if llm_only():
+            print("LLM-only mode: no ComfyUI jobs")
+    return 0
+
+
+def kinds(_args):
+    c = conf()
+    print(f"{'kind':14} {'run GB':>6} {'load GB':>7} {'load s':>6}  cards")
+    for n, k in c["kinds"].items():
+        print(f"{n:14} {k['run']:>6} {k['load']:>7} {k['load_s']:>6}  {','.join(k['prefer'])}"
+              f"{'  (short)' if k.get('short') else ''}")
+    print(f"budget {c['ram_budget_gb']} GB of GPU-HOST anon RAM")
+    return 0
+
+
+def main(argv):
+    global AS
+    args = list(argv)
+    AS = opt(args, "--as", "local", r"[A-Za-z0-9._-]{1,30}")
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.split("\nSource:")[0])
+        return 0
+    verb, rest = args[0], args[1:]
+    fn = {"ask": ask, "renew": renew, "done": done, "status": status, "kinds": kinds}.get(verb)
+    if not fn:
+        die(f"unknown verb {verb} (ask|renew|done|status|kinds)")
+    return fn(rest)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

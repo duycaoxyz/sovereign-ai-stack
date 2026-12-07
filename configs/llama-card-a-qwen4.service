@@ -1,0 +1,24 @@
+# Sanitized systemd unit for Card A: Interactive 320K Orchestrator + Vision (RX 7900 XTX 24 GB)
+# Engine: stew675/llama.cpp rdna-boosts (commit 97fade1, ROCm 7.2.4 gfx1100)
+# Measured (2026-12-07): 132.1 tok/s short | 108.4 tok/s @ 65K | 80.3 tok/s @ 115K | 165.5 tok/s 2-slot agg
+[Unit]
+Description=llama-server Card A (Qwen4-35B-A3B IQ4_XS 320K + Vision)
+After=network.target
+
+[Service]
+Type=simple
+Environment=HIP_VISIBLE_DEVICES=0
+Environment=HSA_ENABLE_SDMA=0
+ExecStart=/opt/llama-rdna-boosts/bin/llama-server \
+  --model /mnt/hot-ssd/models/Qwen4-35B-A3B-Heretic-IQ4_XS.gguf \
+  --mmproj /mnt/hot-ssd/models/mmproj-Qwen4-35B-A3B-Q8_0.gguf \
+  --host 127.0.0.1 --port 11435 \
+  --ctx-size 327680 --parallel 2 --kv-unified \
+  --cache-type-k q4_0 --cache-type-v q4_0 \
+  --flash-attn on --lazy-mode auto --fit off \
+  -ngl 99 -b 2048 -ub 512 -n 32768 --reasoning-effort off
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

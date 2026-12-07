@@ -1,0 +1,340 @@
+#!/bin/bash
+# gpu-ctl: model and service control on GPU-HOST's two RX 7900 XTX cards, for the boxes that run
+# pipelines (VM-A vm-product, VM-B xyz, VM-C vm-client) and for local use.
+# Added 2026-10-03 (the operator: "full control to load/unload models as the pipeline needs").
+#
+# 2026-11-07 LAYOUT (read this first; the card notes further down are history):
+#   card A = Sapphire GPU-ec8c2071ce42073e on OCuLink: hipfire-a :8080 (Qwen3.8-27B MTP, XYZ chat). The old
+#            "card C" units pin this same GPU and count as card A now: llama-c, llama-voice-c, comfyui-c,
+#            faceid, gpu-host-stt, gpu-host-tts, gpu-host-ocr, gpu-host-embed (and llama-server).
+#   card B = XFX GPU-6b39429f5c73b427 on USB4: hipfire-b :8082 (Qwen3.8-27B MTP, private box chat), and the
+#            old card-B units comfyui-video, llama-27b-b, llama-nemo-b, llama-lfm3-b, gpu-host-embed-b, moshi, minicpm-o.
+#   No card C. One owner per card: while hipfire-X runs, nothing else of card X starts (exit 1, and
+#   gpu-card-guard enforces the same thing in systemd), and hipfire-X starts only on an empty card.
+#   Hand card B to ComfyUI: gpu ctl stop hipfire-b; gpu ctl start comfyui-video. Give it back:
+#   gpu ctl stop comfyui-video; gpu ctl start hipfire-b. Both cards are chat lanes, so ask the operator first.
+#
+#   gpu-ctl status                          both cards: VRAM, GPU services, lease, llm-use model
+#   gpu-ctl start|stop|restart UNIT         UNIT: llama-server | llama-b | llama-27b-b | llama-c | comfyui | comfyui-video
+#                                           | comfyui-c | faceid | gpu-host-stt | gpu-host-tts | gpu-host-ocr (speech, OCR, card C)
+#                                           | moshi | minicpm-o (the two duplex voice models, card B)
+#   gpu-ctl enable|disable UNIT             boot state. A disabled llama-server = "LLM retired" to gpu-use.
+#                                           moshi and minicpm-o are on demand only (refused)
+#   gpu-ctl free a|b|c|all                  stop every GPU service on that card (b, c also unload gpu-host-models there)
+#   gpu-ctl clear a|b|c|all                   empty ComfyUI's VRAM on that card (unload models, keep it running;
+#                                           queued work finishes first). The vram_first node also does this
+#                                           itself whenever the next job is a different kind.
+#   gpu-ctl llm list|MODEL                  swap card A's llama-server model (llm-use)
+#   gpu-ctl burst on [--for DUR] [--keep-faceid]|off|status card C: burst = tools stopped, comfyui-c :8192 up for two-card image or
+#                                           Wan runs (--for 2h reverts by itself); off = back to tools mode
+#                                           (refused while comfyui-c has work, unless --force). card-c-mode does it.
+#                                           `start comfyui-c` = `burst on`, `stop comfyui-c` = `burst off` (2026-10-17)
+#   gpu-ctl load ID --for agency|personal|internal    load a gpu-host-models model (card C, else B, via gpu-sched)
+#   gpu-ctl unload [ID|all]                 unload gpu-host-models model(s)
+#   gpu-ctl mode status|media|llm-only      2026-10-28 (the operator): the agent boxes lift and restore LLM-only mode.
+#                                           media = lock file moved to /etc/gpu-use.llm-only.off (LLMs keep running;
+#                                           free a card next, e.g. `stop llama-c` then `burst on`); llm-only = put it back.
+#
+# Options: --as NAME (who is asking; set by gpu-use-remote, never by the client), --force.
+#
+# Cards: A = OCuLink, the LLM card since 2026-10-15 (llama-server :8080 Qwen3.6-35B MTP, 2 x 131k;
+#            comfyui :8188 is refused while it runs; gpu-host-models never uses it since 2026-10-17),
+#        B = USB4 (llama-b :8081 Qwen3.6-35B, llama-27b-b :8082 Qwen3.8-27B 262k (chat lane 1
+#            since 2026-10-07), comfyui-video :8190 Wan 2.2 + SeedVR2,
+#            moshi https :8998 ~19 GB, minicpm-o https :8006 ~21 GB).
+#        C = 2nd USB4 (comfyui-c :8192 Wan 2.2 + SeedVR2, same install as comfyui-video; faceid :8195,
+#            gpu-host-stt :8196, gpu-host-tts :8197, gpu-host-ocr :8198; llama-c :8083 Qwen3.8-27B, only when comfyui-c is stopped).
+#            2026-10-17: card C is the tools card. Tools mode (default, boot) keeps those tools resident
+#            (card-c-tools.service); burst mode stops them and runs comfyui-c instead (card-c-mode).
+# Card B holds one big model at a time: starting moshi stops minicpm-o and the other way round,
+# and both refuse while llama-b is up (and llama-b while either is up). Wan/SeedVR2 jobs on
+# comfyui-video run out of VRAM while a duplex model is loaded; `gpu-ctl free b` clears it all.
+# 2026-10-07 (the operator): faceid, moshi, minicpm-o added so VM-A/101/102 can load/unload every model.
+# Safety: anything that stops or restarts a service refuses (exit 2) while that service has
+# work in flight, and (exit 3) while another box holds the gpu-use lease, unless --force.
+# Every action is logged to the journal (tag gpu-ctl) with the caller's name.
+#
+# Source: pve:/root/fleet-standard/gpu/server/gpu-ctl. Installed by install-gpu-server.sh.
+set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+UNITS="hipfire-a llama-inkling-a hipfire-b llama-inkling-b llama-server llama-b llama-27b-b llama-nemo-b llama-lfm3-b gpu-host-embed-b llama-c llama-voice-c comfyui-video comfyui-c faceid gpu-host-stt gpu-host-tts gpu-host-ocr gpu-host-embed moshi minicpm-o"
+DUPLEX="moshi minicpm-o"
+LLM_B="llama-b llama-27b-b llama-nemo-b"   # card-B LLMs: one at a time, never next to a duplex model
+LEASE=/run/gpu-use/lease
+AS="local"; FORCE=0; ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --as) AS="${2:-}"; shift 2 ;;
+    --force) FORCE=1; shift ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+set -- "${ARGS[@]}"
+VERB="${1:-status}"; shift || true
+
+log() { logger -t gpu-ctl -- "$AS: $*"; }
+die() { echo "gpu-ctl: $1" >&2; log "REFUSED/FAILED: $1"; exit "${2:-1}"; }
+# minicpm-o is two systemd units: the gateway (web UI) Requires the worker (model + engine).
+sysunits() { case "$1" in minicpm-o) echo "minicpm-o-gateway minicpm-o-worker" ;; hipfire-a) echo "hipfire-a hf-proxy-a" ;; llama-inkling-a) echo "llama-inkling-a hf-proxy-inkling-a hf-proxy-inkling-b" ;; hipfire-b) echo "hipfire-b hf-proxy-b" ;; *) echo "$1" ;; esac; }
+mainunit() { case "$1" in minicpm-o) echo minicpm-o-worker ;; *) echo "$1" ;; esac; }
+up() { systemctl is-active --quiet "$(mainunit "$1")"; }
+LLM_ONLY_FILE=/etc/gpu-use.llm-only   # see gpu-use: cards locked to the fleet LLM while it exists
+llm_only_guard() {  # start/restart/enable of anything but the 27B LLMs is refused in LLM-only mode
+  [ -e "$LLM_ONLY_FILE" ] && [ "$1" != hipfire-a ] && [ "$1" != llama-inkling-a ] && [ "$1" != hipfire-b ] && [ "$1" != llama-server ] && [ "$1" != llama-27b-b ] && [ "$1" != llama-c ] \
+    && die "GPU-HOST is in LLM-only mode ($LLM_ONLY_FILE): $1 stays off; lift it with gpu ctl mode media" 5
+  return 0
+}
+# 2026-11-07: cards by GPU UUID, the way the units pin them (see gpu-card-guard, which holds the same lists)
+card_of() { case "$1" in hipfire-a|llama-inkling-a|llama-server|llama-c|llama-voice-c|comfyui-c|faceid|gpu-host-stt|gpu-host-tts|gpu-host-ocr|gpu-host-embed) echo a ;;
+                         hipfire-b|llama-inkling-b|llama-b|llama-27b-b|llama-nemo-b|llama-lfm3-b|gpu-host-embed-b|comfyui-video|moshi|minicpm-o) echo b ;; esac; }
+port_of() { case "$1" in hipfire-a|llama-inkling-a) echo 8080 ;; hipfire-b) echo 8082 ;; llama-inkling-b) echo 8089 ;; llama-server) echo 8080 ;; llama-b) echo 8081 ;; llama-27b-b) echo 8082 ;; llama-nemo-b) echo 8086 ;; llama-lfm3-b) echo 8087 ;; gpu-host-embed-b) echo 8199 ;; llama-c) echo 8083 ;; llama-voice-c) echo 8088 ;; comfyui) echo 8188 ;; comfyui-video) echo 8190 ;; comfyui-c) echo 8192 ;;
+                         faceid) echo 8195 ;; gpu-host-stt) echo 8196 ;; gpu-host-tts) echo 8197 ;; gpu-host-ocr) echo 8198 ;; gpu-host-embed) echo 8199 ;; moshi) echo 8998 ;; minicpm-o) echo 8006 ;; esac; }
+is_duplex() { case " $DUPLEX " in *" $1 "*) return 0 ;; esac; return 1; }
+valid_unit() { case " $UNITS " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# Cards by the pve root port they hang off (bus numbers move, the "removable" flag fits both USB4 cards):
+# A = OCuLink 00:02.4, B = USB4 port 1 00:04.1 (2026-11-07; USB4 port 0 00:03.1, the old card C, is empty).
+card_port() { case "$1" in a) echo 0000:00:02.4 ;; b) echo 0000:00:04.1 ;; esac; }
+vram() {  # card -> "used / total MiB"
+  local d want="$1"
+  for d in /sys/class/drm/card[0-9]*/device; do
+    [ -f "$d/mem_info_vram_used" ] || continue
+    # 2026-11-02: no device-id filter (0x744c matched only the 7900 XTX, so card A's R9700 read "absent");
+    # the root-port match below already skips the iGPU.
+    if [[ "$(readlink -f "$d")" == */"$(card_port "$want")"/* ]]; then
+      echo "$(( $(cat "$d/mem_info_vram_used") / 1048576 )) / $(( $(cat "$d/mem_info_vram_total") / 1048576 )) MiB"; return
+    fi
+  done
+  echo "absent"
+}
+
+api_key() { grep -oP '^LLAMA_API_KEYS=\K[^,"]+' /etc/llama-server.env 2>/dev/null | head -1; }
+busy() {  # unit -> prints a reason when it has work in flight
+  local u="$1" p; p=$(port_of "$u")
+  up "$u" || return 0
+  case "$u" in
+    hipfire-a|llama-inkling-a|hipfire-b|llama-server|llama-b|llama-27b-b|llama-nemo-b|llama-c|llama-voice-c)
+      # /metrics, not /slots: /slots shows prompt text and is off since 2026-10-11
+      local n; n=$(curl -sf --max-time 3 -H "Authorization: Bearer $(api_key)" "http://127.0.0.1:$p/metrics" 2>/dev/null \
+        | awk '/^llamacpp:requests_processing /{print int($2)}')
+      [ "${n:-0}" -gt 0 ] && echo "$u is answering $n request(s)" ;;
+    comfyui|comfyui-video|comfyui-c)
+      local q; q=$(curl -sf --max-time 3 "http://127.0.0.1:$p/queue" 2>/dev/null \
+        | python3 -c 'import json,sys; q=json.load(sys.stdin); print(len(q["queue_running"]), len(q["queue_pending"]))' 2>/dev/null)
+      [ -n "$q" ] && [ "$q" != "0 0" ] && echo "$u queue: ${q% *} running, ${q#* } pending" ;;
+    moshi)
+      local n; n=$(ss -Htn state established "( sport = :8998 )" 2>/dev/null | wc -l)
+      [ "${n:-0}" -gt 0 ] && echo "moshi has $n live connection(s) (someone is talking to it)" ;;
+    minicpm-o)
+      local s; s=$(curl -sf --max-time 3 http://127.0.0.1:22400/health 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("worker_status",""))' 2>/dev/null)
+      [ -n "$s" ] && [ "$s" != idle ] && echo "minicpm-o worker is $s (a session is running)" ;;
+  esac
+}
+
+TOOL_UNITS="faceid gpu-host-stt gpu-host-tts gpu-host-ocr gpu-host-embed"   # may share a card with each other, never with an LLM or ComfyUI
+is_tool() { case " $TOOL_UNITS " in *" $1 "*) return 0 ;; esac; return 1; }
+card_owner_room() {  # 2026-11-07: one owner per card, the same rule gpu-card-guard enforces in systemd
+  local u="$1" c o; c=$(card_of "$u")
+  [ -n "$c" ] || return 0
+  for o in $UNITS; do
+    [ "$o" = "$u" ] || [ "$(card_of "$o")" != "$c" ] && continue
+    is_tool "$u" && is_tool "$o" && continue
+    up "$o" || continue
+    case "$o" in
+      hipfire-a|llama-inkling-a|llama-server) [ "$c" = a ] && die "card A belongs to $o (XYZ chat :8080); ask the operator, then gpu-ctl stop $o first" 1 ;;
+      hipfire-b) die "card B belongs to hipfire-b (the local 27B LLM, private box chat :8082); ask the operator, then gpu-ctl stop hipfire-b first" 1 ;;
+    esac
+    die "card ${c^^} has $o running; gpu-ctl stop $o (or free $c) before $u" 1
+  done
+  return 0
+}
+
+card_b_room() {  # duplex unit or llama-b about to start -> make card B room, or refuse
+  local u="$1" o
+  card_owner_room "$u"
+  if is_duplex "$u"; then
+    for o in $LLM_B; do up "$o" && die "card B has $o loaded (a chat lane); gpu-ctl stop $o first" 1; done
+    for o in $DUPLEX; do
+      [ "$o" = "$u" ] && continue
+      up "$o" || continue
+      guard_stop "$o"; log "start $u: stop $o (one duplex model per card)"
+      systemctl stop $(sysunits "$o"); echo "-> $o stopped to make room"
+    done
+  elif [ "$u" = llama-c ] || [ "$u" = llama-voice-c ]; then
+    for o in llama-c llama-voice-c; do [ "$o" = "$u" ] && continue; up "$o" && die "card A has $o loaded; gpu-ctl stop $o first" 1; done
+    up comfyui-c && die "card A runs comfyui-c (video); gpu-ctl stop comfyui-c first" 1
+    for o in faceid gpu-host-stt gpu-host-tts gpu-host-ocr gpu-host-embed; do up "$o" && die "card A is in tools mode ($o up); gpu-ctl free a first" 1; done
+  elif [ "$u" = comfyui-c ]; then
+    up llama-c && die "card A has llama-c loaded; gpu-ctl stop llama-c first" 1
+    # 2026-11-02 (the operator): card A = the XYZ voice brain; starting ComfyUI there would stop it silently (Conflicts=).
+    up llama-voice-c && die "card A runs the voice brain (llama-voice-c :8088, XYZ voice); ask the operator, then gpu-ctl stop llama-voice-c first" 1
+  elif [ "$u" = comfyui ]; then
+    up llama-server && die "card A is the LLM card (llama-server); use comfyui-video (card B) or comfyui-c (card C)" 1
+  elif [ "$u" = comfyui-video ]; then
+    # 2026-11-01 (the operator): card B = Nemotron chat lane for XYZ + VM-EXP; starting ComfyUI there used to stop it silently (Conflicts=).
+    up llama-nemo-b && die "card B runs Nemotron (llama-nemo-b :8086, XYZ + VM-EXP chat lane); ask the operator, then gpu-ctl stop llama-nemo-b first" 1
+    # 2026-11-02: comfyui-video and LFM3 do not share card B (Conflicts=); starting ComfyUI silently killed voice once.
+    up llama-lfm3-b && die "card B runs LFM3-Omni (llama-lfm3-b :8087, the ears and mouth of every voice call); ask the operator, then gpu-ctl stop llama-lfm3-b first" 1
+  elif [ "$u" = llama-b ] || [ "$u" = llama-27b-b ] || [ "$u" = llama-nemo-b ]; then
+    up comfyui-video && [ "$u" = llama-nemo-b ] && die "card B runs comfyui-video; gpu-ctl stop comfyui-video first" 1
+    for o in $DUPLEX $LLM_B; do [ "$o" = "$u" ] && continue; up "$o" && die "card B has $o loaded; gpu-ctl stop $o first" 1; done
+  fi
+  return 0
+}
+
+lease_check() {  # refuse when another box holds the lease
+  [ -f "$LEASE" ] || return 0
+  local L_OWNER="" L_EXPIRES=0 L_SINCE=0 L_NOTE=""
+  . "$LEASE"
+  [ -n "$L_OWNER" ] && [ "$(date +%s)" -lt "$L_EXPIRES" ] || return 0
+  [ "$L_OWNER" = "$AS" ] && return 0
+  [ "$FORCE" = 1 ] && { log "overriding lease of $L_OWNER (--force)"; return 0; }
+  die "the GPU lease is held by $L_OWNER until $(date -d @"$L_EXPIRES" +%H:%M)${L_NOTE:+ ($L_NOTE)}; wait, or add --force" 3
+}
+
+guard_stop() {  # unit
+  lease_check
+  local why; why=$(busy "$1")
+  if [ -n "$why" ]; then
+    [ "$FORCE" = 1 ] && { log "stopping $1 while busy (--force): $why"; return 0; }
+    die "$why; retry when idle, or add --force" 2
+  fi
+}
+
+wait_ready() {  # unit
+  local u="$1" p i url; p=$(port_of "$u")
+  case "$u" in
+    hipfire-*|llama-*|faceid|gpu-host-stt|gpu-host-tts|gpu-host-ocr|gpu-host-embed|gpu-host-embed-b) url="http://127.0.0.1:$p/health" ;;
+    moshi) url="https://127.0.0.1:$p/" ;;
+    minicpm-o) url="https://127.0.0.1:$p/health" ;;
+    *) url="http://127.0.0.1:$p/system_stats" ;;
+  esac
+  for i in $(seq 1 300); do
+    if curl -skf --max-time 2 "$url" >/dev/null 2>&1; then
+      # the minicpm-o gateway answers before the worker has the model on the card
+      [ "$u" = minicpm-o ] && ! curl -sf --max-time 2 http://127.0.0.1:22400/health 2>/dev/null | grep -q '"model_loaded": *true' \
+        || { echo "-> $u ready after ${i}s"; return 0; }
+    fi
+    up "$u" || { echo "-> $u died; journalctl -u $(mainunit "$u") -n 40"; return 1; }
+    sleep 1
+  done
+  echo "-> $u not ready after 300s"; return 1
+}
+
+status() {
+  local c u
+  for c in a b; do
+    case $c in a) echo "card A (OCuLink, GPU-ec8c)  VRAM $(vram a)" ;; b) echo "card B (USB4, GPU-6b39)     VRAM $(vram b)" ;; esac
+    for u in $UNITS; do
+      [ "$(card_of "$u")" = $c ] || continue
+      # list the owner, plus anything that is up or boot-enabled; the many disabled old units stay quiet
+      [ "$u" = "hipfire-$c" ] || up "$u" || systemctl is-enabled --quiet "$(mainunit "$u")" 2>/dev/null || continue
+      printf '  %-14s %-9s boot:%-9s :%s  %s\n' "$u" "$(systemctl is-active "$(mainunit "$u")")" \
+        "$(is_duplex "$u" && echo on-demand || systemctl is-enabled "$u" 2>/dev/null)" \
+        "$(port_of "$u")" "$(busy "$u")"
+    done
+  done
+  echo "  (stopped, boot-disabled units are not listed; any of: $UNITS)"
+  up llm-pool && echo "llm-pool: up on :8085 (sub-agents over both hipfire cards)"
+  if [ -f "$LEASE" ]; then
+    local L_OWNER="" L_EXPIRES=0 L_SINCE=0 L_NOTE="" L_JOBS=""; . "$LEASE"
+    [ -n "$L_OWNER" ] && [ "$(date +%s)" -lt "$L_EXPIRES" ] \
+      && echo "lease: $L_OWNER until $(date -d @"$L_EXPIRES" +%H:%M)${L_NOTE:+ ($L_NOTE)}" || echo "lease: free"
+  else echo "lease: free"; fi
+  [ -e "$LLM_ONLY_FILE" ] && echo "mode: LLM-ONLY ($LLM_ONLY_FILE): only the LLMs (hipfire-a, hipfire-b) may start; image/video/voice refused"
+  gpu-host-models status 2>/dev/null | sed -n '/in VRAM now/p' | sed 's/^ */gpu-host-models: /'
+}
+
+# card C modes (2026-10-17) ended with card C (2026-11-04). comfyui-c pins card A's GPU now, so it is a
+# plain unit behind the card-A owner check: gpu ctl stop hipfire-a, then gpu ctl start comfyui-c.
+case "$VERB" in burst) die "burst mode was card C's, and there is no card C since 2026-11-04. comfyui-c now runs on card A: gpu-ctl stop hipfire-a (XYZ chat; ask the operator), then gpu-ctl start comfyui-c" ;; esac
+
+case "$VERB" in
+  status) status ;;
+  start|restart|stop)
+    u="${1:-}"; valid_unit "$u" || die "unit must be one of: $UNITS"
+    [ "$VERB" = start ] && up "$u" && { echo "-> $u already running"; exit 0; }
+    [ "$VERB" != start ] && guard_stop "$u"
+    [ "$VERB" = start ] && lease_check
+    [ "$VERB" != stop ] && llm_only_guard "$u"
+    [ "$VERB" != stop ] && card_b_room "$u"
+    log "$VERB $u"
+    case "$u:$VERB" in
+      minicpm-o:start) systemctl start minicpm-o-gateway ;;          # Requires= pulls the worker in
+      *) systemctl "$VERB" $(sysunits "$u") ;;
+    esac || die "systemctl $VERB $u failed"
+    if [ "$VERB" = stop ]; then echo "-> $u stopped"; else wait_ready "$u" || exit 1; fi ;;
+  enable|disable)
+    u="${1:-}"; valid_unit "$u" || die "unit must be one of: $UNITS"
+    is_duplex "$u" && die "$u is on demand only (card B is shared); use start/stop"
+    [ "$VERB" = enable ] && llm_only_guard "$u"
+    if [ "$VERB" = enable ]; then   # 2026-11-07: two boot-enabled owners of one card would both start at boot
+      c=$(card_of "$u")
+      for o in $UNITS; do
+        [ "$o" = "$u" ] || [ "$(card_of "$o")" != "$c" ] && continue
+        { [ "$u" = "hipfire-$c" ] || [ "$o" = "hipfire-$c" ]; } || continue
+        systemctl is-enabled --quiet "$(mainunit "$o")" 2>/dev/null && die "$o is boot-enabled on card ${c^^}; gpu-ctl disable $o first" 1
+      done
+    fi
+    log "$VERB $u"; systemctl "$VERB" "$u" 2>&1 | grep -v '^Created\|^Removed' ; echo "-> $u boot: $(systemctl is-enabled "$u")" ;;
+  free)
+    c="${1:-}"; case "$c" in a|b|all) ;; c) die "there is no card C since 2026-11-04 (its units now count as card A)" ;; *) die "free a|b|all" ;; esac
+    for u in $UNITS; do
+      { [ "$c" = all ] || [ "$(card_of "$u")" = "$c" ]; } || continue
+      up "$u" || continue
+      guard_stop "$u"; log "free $c: stop $u"; systemctl stop $(sysunits "$u"); echo "-> $u stopped"
+    done
+    case $c in
+      all) log "free all: gpu-host-models unload all"; gpu-host-models unload all >/dev/null 2>&1; echo "-> gpu-host-models unloaded" ;;
+      a|b) log "free $c: gpu-host-models unload all --card $c"; gpu-host-models unload all --card "$c" >/dev/null 2>&1; echo "-> gpu-host-models unloaded from card ${c^^}" ;;
+    esac
+    echo "card A VRAM $(vram a), card B VRAM $(vram b)" ;;
+  clear)
+    c="${1:-}"; case "$c" in a|b|all) ;; *) die "clear a|b|all" ;; esac
+    for pair in a:8192 b:8190; do
+      { [ "$c" = all ] || [ "${pair%%:*}" = "$c" ]; } || continue
+      port="${pair#*:}"
+      log "clear ${pair%%:*}: ComfyUI :$port /free"
+      curl -s -m 10 -X POST -H 'Content-Type: application/json' -d '{"unload_models":true,"free_memory":true}' \
+        "http://127.0.0.1:$port/free" >/dev/null && echo "-> card ${pair%%:*} ComfyUI :$port cleared" \
+        || echo "-> card ${pair%%:*} ComfyUI :$port not answering"
+    done
+    sleep 3; echo "card A VRAM $(vram a), card B VRAM $(vram b)" ;;
+  llm)
+    m="${1:-list}"
+    [ "$m" = list ] && { llm-use list; exit 0; }
+    [[ "$m" =~ ^[A-Za-z0-9._-]{1,40}$ ]] || die "bad model name"
+    [ -f "/etc/llama-server.d/$m.env" ] || { llm-use list; die "no such model: $m"; }
+    up hipfire-a && die "card A runs hipfire-a; llm-use swaps llama-server models, which would load next to it. Not available in the hipfire layout" 1
+    guard_stop llama-server
+    log "llm-use $m"; llm-use "$m" ;;
+  load)
+    id="${1:-}"; [[ "$id" =~ ^[a-z0-9._-]{1,40}$ ]] || die "load ID --for agency|personal|internal"
+    lease_check; log "gpu-host-models load $id ${*:2}"; gpu-host-models load "$id" "${@:2}" ;;
+  unload)
+    id="${1:-all}"; [[ "$id" =~ ^[a-z0-9._-]{1,40}$ ]] || die "unload [ID|all]"
+    log "gpu-host-models unload $id"; gpu-host-models unload "$id" ;;
+  mode)
+    case "${1:-status}" in
+      status) [ -e "$LLM_ONLY_FILE" ] && echo "mode: llm-only ($LLM_ONLY_FILE)" || echo "mode: media (image, video, voice and tools jobs allowed)" ;;
+      media)
+        [ -e "$LLM_ONLY_FILE" ] || { echo "-> already in media mode"; exit 0; }
+        { cat "$LLM_ONLY_FILE"; echo "$(date '+%F %T') lifted by $AS via gpu-ctl mode media"; } > "$LLM_ONLY_FILE.off" && rm -f "$LLM_ONLY_FILE"
+        log "mode media (LLM-only lifted)"
+        echo "-> media mode: image/video/voice/tools jobs allowed. The LLMs still hold every card:"
+        echo "   free one first, e.g. gpu ctl stop hipfire-b && gpu ctl start comfyui-video (card B), or gpu ctl stop hipfire-a && gpu ctl start comfyui-c (card A)."
+        echo "   Put the lock back with gpu ctl mode llm-only when the job is done." ;;
+      llm-only)
+        [ -e "$LLM_ONLY_FILE" ] && { echo "-> already in llm-only mode"; exit 0; }
+        if [ -f "$LLM_ONLY_FILE.off" ]; then sed '/lifted by .* via gpu-ctl mode media$/d' "$LLM_ONLY_FILE.off" > "$LLM_ONLY_FILE"
+        else echo "LLM-only mode set by $AS via gpu-ctl mode llm-only, $(date '+%F %T')" > "$LLM_ONLY_FILE"; fi
+        chmod 644 "$LLM_ONLY_FILE"; log "mode llm-only (lock restored)"
+        echo "-> llm-only mode restored. Media services already running keep running: stop them and start"
+        echo "   the LLMs again (gpu ctl stop comfyui-video; gpu ctl start hipfire-b, or comfyui-c and hipfire-a)." ;;
+      *) die "mode status|media|llm-only" ;;
+    esac ;;
+  -h|--help|help) sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown verb: $VERB (gpu-ctl help)" ;;
+esac
