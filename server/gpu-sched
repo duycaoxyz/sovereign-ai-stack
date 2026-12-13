@@ -35,7 +35,7 @@ State: /run/gpu-sched/state.json (lock /run/gpu-sched/lock). Log: journald tag g
 JSON line per finished ticket in /var/log/gpu-sched.jsonl with the GPU-HOST anon peak seen during it,
 for tuning the RAM figures in /etc/gpu-sched.json.
 
-Source: pve:/root/fleet-standard/gpu/server/gpu-sched. Deploy only from there.
+Sanitized whole-card GPU job scheduler.
 """
 import fcntl
 import json

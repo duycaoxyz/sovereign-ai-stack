@@ -10,7 +10,7 @@
  *  - vm_brief:         One-call orientation: persistent AGY channels + vm-index/INDEX.md + session-map.md.
  *  - vm_search:        Fast local FTS5/hybrid search via /usr/local/bin/vm-search.
  *
- * Canonical source: pve:/root/fleet-standard/agy/mcp/agy-orchestrator.mjs
+ * Sanitized production source: agy-orchestrator.mjs
  */
 
 import fs from 'node:fs';
@@ -22,13 +22,13 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 
 let ctx = {
-  stateDir: '/root/data/mcp-server',
+  stateDir: process.env.MCP_STATE_DIR || '/var/lib/mcp-server',
   agyJobs: new Map(),
   spawnAgyJob: null,
   hostname: os.hostname(),
 };
 
-let channelsFile = '/root/data/mcp-server/agy-channels.json';
+let channelsFile = process.env.AGY_CHANNELS_FILE || '/var/lib/mcp-server/agy-channels.json';
 let channels = {}; // channelSlug -> { channel, conversation_id, cwd, created_at, last_used, turns, last_job_id, last_prompt_preview, history: [] }
 
 function loadChannels() {
@@ -132,7 +132,7 @@ export const AGY_ORCH_TOOLS = [
           type: 'boolean',
           description: 'If true, archives the current conversation_id for this channel and starts a fresh one (default false)',
         },
-        notify_telegram: { type: 'boolean', description: 'Send a tg-duy completion ping when done (default false)' },
+        notify_telegram: { type: 'boolean', description: 'Send a Telegram completion ping when done (default false)' },
       },
       required: ['prompt'],
     },
@@ -173,7 +173,7 @@ export const AGY_ORCH_TOOLS = [
       type: 'object',
       properties: {
         include_index: { type: 'boolean', description: 'Include vm-index/INDEX.md (default true)' },
-        include_session_map: { type: 'boolean', description: 'Include /root/session-map.md (default true)' },
+        include_session_map: { type: 'boolean', description: 'Include workspace session-map.md (default true)' },
         include_agy_sessions: { type: 'boolean', description: 'Include vm-index/agy-sessions.md (default true)' },
         max_chars_per_doc: { type: 'integer', description: 'Max characters per embedded doc (default 14000, max 40000)' },
       },

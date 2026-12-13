@@ -16,7 +16,7 @@
 #
 # Card A = Sapphire GPU-ec8c2071ce42073e on OCuLink (pve 07:00.0; was "card C" before 2026-11-04).
 # Card B = XFX GPU-6b39429f5c73b427 on USB4 (pve 6c:00.0).
-# Source: pve:/root/fleet-standard/gpu/server/gpu-card-guard. Keep CARD_A/CARD_B in step with gpu-ctl.
+# Sanitized ROCm card-ownership guard. Keep CARD_A/CARD_B aligned with gpu-ctl.
 set -u
 CARD_A="hipfire-a llama-inkling-a llama-server llama-c llama-voice-c comfyui-c card-c-tools faceid gpu-host-stt gpu-host-tts gpu-host-ocr gpu-host-embed gpu-host-music"
 CARD_B="hipfire-b llama-inkling-b llama-b llama-27b-b llama-nemo-b llama-lfm3-b gpu-host-embed-b comfyui-video moshi minicpm-o-worker"

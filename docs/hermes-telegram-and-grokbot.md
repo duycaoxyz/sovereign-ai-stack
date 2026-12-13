@@ -11,7 +11,7 @@ Consolidate reactive chat onto a single Hermes gateway backed by local GPU infer
 In-package edits to agent libraries silently revert on the next `pip` or CLI upgrade. Keep all operational hardening in two persistent places:
 
 - **Config level:** Context window limits, `enable_thinking: false` kwargs for Qwen-family models (preventing empty replies when thinking burns `max_tokens`), and explicit provider failover order.
-- **User plugins and watchdogs:** Custom tool plugins (such as `duy-files` RAG prefetch and `web-crawl4ai` local search) plus external 2-minute cron watchdogs (`circuit-breaker` for runaway loops and `queue-guard` for wedged chat turns).
+- **User plugins and watchdogs:** Custom tool plugins (such as `files-rag` RAG prefetch and `web-crawl4ai` local search) plus external 2-minute cron watchdogs (`circuit-breaker` for runaway loops and `queue-guard` for wedged chat turns).
 
 ## 3. Persistent Hermes-to-coding-agent bridge
 

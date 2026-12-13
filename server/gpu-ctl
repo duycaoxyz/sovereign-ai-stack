@@ -54,7 +54,7 @@
 # work in flight, and (exit 3) while another box holds the gpu-use lease, unless --force.
 # Every action is logged to the journal (tag gpu-ctl) with the caller's name.
 #
-# Source: pve:/root/fleet-standard/gpu/server/gpu-ctl. Installed by install-gpu-server.sh.
+# Sanitized GPU service controller.
 set -uo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 

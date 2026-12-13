@@ -34,7 +34,7 @@ http://mcp.example.com {
 
 ### Auth Flow
 1. Client fetches `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`.
-2. User signs in once through `/oauth/authorize` (backed by the VM's portal auth) using **PKCE S256** (`scripts/mcp_security.py` — plain downgrade is rejected).
+2. User signs in once through `/oauth/authorize` (backed by the VM's portal auth) using **PKCE S256** (`scripts/mcp_security.py`: plain downgrade is rejected).
 3. Client exchanges the authorization code for a scoped Bearer token and sends JSON-RPC requests (`initialize`, `tools/list`, `tools/call`) to `POST /mcp`.
 
 ## 3. Fail-Closed Security Boundaries

@@ -23,9 +23,9 @@ Instead of spawning throwaway one-shot coding processes that lose context betwee
 - **Persistent named channels:** Each workstream (for example `infra`, `web`, `data`) maps to a durable Antigravity conversation ID stored in local state. Follow-up prompts resume the exact channel with full prior context.
 - **Single-writer lock:** Each channel holds a lock so concurrent Telegram or Slack messages cannot interleave edits on the same repository.
 - **Core MCP tools exposed to Hermes:**
-  - `agy_ask(channel, prompt)` — sends an engineering task to a named Antigravity channel and returns the structured result.
-  - `agy_channels()` — lists active channels, working directories, and lock state.
-  - `vm_brief()` / `vm_search(query)` — queries the local FTS5 VM navigation index so Hermes locates exact files before delegating.
+  - `agy_ask(channel, prompt)`: sends an engineering task to a named Antigravity channel and returns the structured result.
+  - `agy_channels()`: lists active channels, working directories, and lock state.
+  - `vm_brief()` / `vm_search(query)`: queries the local FTS5 VM navigation index so Hermes locates exact files before delegating.
 
 A clean Python reference of the message-routing and allowlist logic lives in `scripts/hermes_agy_bridge.py`.
 

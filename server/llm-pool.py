@@ -21,7 +21,7 @@ Routing:
   probe sees the model and its context size.
 
 The Authorization header is passed through unchanged: callers use their own GPU-HOST key.
-Source: pve:/root/fleet-standard/gpu/server/llm-pool.py. Deploy only from there.
+Sanitized multi-slot LLM worker pool router.
 """
 import hashlib, http.client, json, os, sys, threading, time, urllib.request
 from collections import OrderedDict

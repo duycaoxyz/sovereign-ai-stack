@@ -7,7 +7,7 @@
 #   gpu-health            RAM, swap, both cards (VRAM, busy, temp), ComfyUI queue counts, lease
 #   gpu-health log a|b    ComfyUI load/OOM/timing lines from the last 30 min on that card
 #
-# Source: pve:/root/fleet-standard/gpu/server/gpu-health. Deploy only from there.
+# Sanitized GPU health probe.
 set -uo pipefail
 
 SCHED_CONF=/etc/gpu-sched.json

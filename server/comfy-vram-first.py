@@ -8,8 +8,8 @@ gigabytes of weights in system RAM. Wan on both cards that way filled GPU-HOST's
 This node clears the card whenever a prompt's set of node types differs from the previous prompt's.
 The same kind of job back to back (picker renders, a batch of stills) keeps its models warm.
 
-Source: pve:/root/fleet-standard/gpu/server/comfy-vram-first.py. Installed on GPU-HOST as
-/root/t7/comfyui/custom_nodes/vram_first.py (shared by :8188 card A and :8190 card B). Added 2026-10-05.
+Sanitized VRAM-first ComfyUI node.
+Shared by multi-card ComfyUI instances.
 """
 import gc
 import logging
