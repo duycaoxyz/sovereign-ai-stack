@@ -1,0 +1,33 @@
+# Sanitized reference systemd unit for live Phase 0 Tenstorrent Blackhole p150a serving.
+# Hardware: 1x Tenstorrent Blackhole p150a (32 GiB GDDR6, 120 Tensix tiles, TB5/USB4, FW 19.17.1.0, tt-kmd 2.13.1-pre)
+# Host prerequisite: 1 GiB hugepage reserved via GRUB (default_hugepagesz=1G hugepagesz=1G hugepages=1)
+
+[Unit]
+Description=Local LLM Card B (Tenstorrent Blackhole p150a, tt-lab-qwen4, 1M context)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/fast-ssd/tt-lab-qwen4
+ExecStart=/mnt/fast-ssd/tt-lab-qwen4/bundle/bin/tt-lab-qwen4 \
+  --model-dir /mnt/fast-ssd/tt-lab-qwen4/hf-OpenUncensored-Qwen4-35B-A3B-Uncensored \
+  --images /mnt/fast-ssd/tt-lab-qwen4/images/v2-t120-e7-d62-h7-mtp \
+  --ngram-cache /mnt/fast-ssd/tt-lab-qwen4/cache/ngram-int8 \
+  --host 127.0.0.1 --port 11438 \
+  --threads 8 --tiles 120 --precision 6,7,7 \
+  --attention device --context 1048576 \
+  --prefill pf2:4096 --device-prefill 112 \
+  --mtp-image --mtp 1 --mtp-context 262144 --mtp-draft-head 32k \
+  --spec-guard on --spec-reprobe 64 --spec-reprobe-max 512 \
+  --spec-reprobe-margin 0.05 --spec-reprobe-abort 4,0.8 \
+  --prefix-cache on --prefix-host-mb 4096 \
+  --temperature 0.6 --http-timeout 120
+MemoryHigh=27G
+MemoryMax=30G
+SwapMax=0
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
