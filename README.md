@@ -3,7 +3,6 @@
 Production bare-metal open-silicon inference (live Tenstorrent Blackhole `p150a` + AMD RX 7900 XTX), multi-channel Hermes-to-Antigravity orchestration (Telegram and Slack), per-VM custom OAuth 2.1 PKCE MCP servers (BYO-AI: Claude, Grokbot, Gemini, Cursor), and host-resilience tooling across isolated Proxmox LXC containers.
 
 - Live hardware and 38-model benchmark companion: [ai.duycao.xyz](https://ai.duycao.xyz/)
-- Live full-stack AI PoV workbench: [ai.duycao.xyz/pov/](https://ai.duycao.xyz/pov/)
 
 ## Live Inference Serving (Dec 2026: Phase 0 Tenstorrent Blackhole `p150a`)
 
