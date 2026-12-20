@@ -14,13 +14,15 @@ We are currently operating in **Phase 0**. **Phase 1** starts Mid Jan 2027 when 
 | **Phase 3a** | EPYC expansion | EPYC rig (expanded) + 1x Mac Studio | 4x `p150a` (128 GB) + 2x `7900 XTX` (48 GB) + 1x M5 Ultra GPU | EPYC 256 GB (~240+ GiB usable) + Mac 256 GB | Local (1x Mac Studio) |
 | **Phase 3b** | Mac cluster | EPYC rig (expanded) + 2x Mac Studio (EXO) | 4x `p150a` (128 GB) + 2x `7900 XTX` (48 GB) + 2x M5 Ultra GPU | EPYC 256 GB + 2x Mac 512 GB (384 GB default / ~440 GB wired) | Local (2x Mac Studio EXO cluster) |
 
-## Phase 0: Single-Host Brain + Specialist Node (Live Now, Dec 2026)
+## Phase 0: Single-Host Dual-Card Node (Live Now, Dec 2026)
 
 A Minisforum UM890 Pro (`pve`, 16c CPU, 60 GiB host RAM, 15 GiB swap) hosts both the Proxmox fleet and the CT104 inference container. Storage combines a 512 GB internal NVMe (Proxmox and LXCs), a T7 #2 2 TB USB4 SSD (`/mnt/t7-hot`) for hot model weights and Python venvs, an 8 TB NAS HDD model vault, and a T7 #1 Proxmox Backup Server (PBS) target.
 
-- **Card B (Brain, TB5/USB4):** `1x Tenstorrent Blackhole p150a` (32 GB GDDR6, 120 Tensix tiles) running bare-metal `tt-lab-qwen4` (`deef4b23a76e`) on `OpenUncensored/Qwen4-35B-A3B-Uncensored` (~135 tok/s code, 1M context, 54-60 W). Serves all Hermes, OpenCode, and local voice LLM traffic.
-- **Card A (Specialists, OCuLink):** `1x Sapphire RX 7900 XTX` (24 GB) running resident `card-c-tools` (~10.3 GiB / 24 GiB VRAM): Whisper large-v3-turbo STT (`:8196`), Kokoro-82M TTS (`:8197`), PaddleOCR-VL 1.6 OCR (`:8198`), Qwen3-Embedding-0.6B (`:8199`), and MiniCPM-V 4.6 abliterated Q8_0 vision (`:11436`). Stopped on demand for `comfyui-c` media generation or `llm-card-a`.
-- **Host RAM constraint:** ~32 to 38 GiB usable for the LLM host process while specialists are resident.
+- **Card B (1M Brain, TB5/USB4):** `1x Tenstorrent Blackhole p150a` (32 GB GDDR6, 120 Tensix tiles) running bare-metal `tt-lab-qwen4` (`deef4b23a76e`) on `OpenUncensored/Qwen4-35B-A3B-Uncensored` (~135 tok/s code, 1M context, 54-60 W). Bridges vision requests and automatic spillover to Card A (`IMAGE_UPSTREAM` + `OVERFLOW_UPSTREAM`).
+- **Card A (Multimodal + 6-Slot Batched Coder, OCuLink):** `1x Sapphire RX 7900 XTX` (24 GB) running upstream `llama.cpp` (`e922afc`, ROCm 7.2.4, HIP graphs + MMQ MFMA) on `AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M` + Meta INT4 DFlash-2 (`n_max=15`) + `mmproj-Q8_0` image/video (`262K` unified `q4_0` KV, 6 continuous-batch slots, **74.3 tok/s** 1x decode, **109.1 tok/s** 6x agg, **919 tok/s** 6K prefill). Swaps on demand to the 8-service `card-c-tools` specialist stack (Whisper STT, Kokoro TTS, PaddleOCR, Qwen3-Embedding 0.6B/4B, MiniCPM-V 4.6 vision, reranker + prompt-injection guard, Qwen2.5-Coder-1.5B FIM) or `comfyui-c`.
+- **Smart Pool (`llm-pool :8085`, 7 slots):** Routes images to Card A, prompts >160K to Card B, keeps sticky sessions with >90% A->B overflow, prefers idle Card B for single-stream text, and sends bursts #2..#7 to Card A.
+- **Standalone Blackhole TTNN Port ([muse-glimmer-1.5-p150a](https://github.com/duycaoxyz/muse-glimmer-1.5-p150a)):** Custom single-device TTNN v7 port of Meta `Muse-Glimmer-1.5-30B` + native 5-layer DFlash2 on one `p150a` with fused 36/64/104-core L1 kernels (`FastAttnPrepOp`, `FastConcatGateOp`, `FastDynamicConvOp`), **512K** DFlash2 context (`BF16` SWA ring + `k8v4` global KV), **156.5 tok/s** peak / **58.0 tok/s** at 16K, **2,854 tok/s** warm 16K prefill, **28.8x** faster LCP prefix TTFT, and zero-overhead GGUF LoRA abliteration.
+- **Host RAM constraint:** ~32 to 38 GiB usable for the inference host alongside system guests.
 - **Orchestrator:** Cloud (Gemini 4 Neon).
 
 ### Measured Live Phase 0 Performance (`tt-lab-qwen4`)
