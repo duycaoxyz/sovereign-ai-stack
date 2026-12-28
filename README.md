@@ -2,9 +2,10 @@
 
 Production bare-metal open-silicon inference (live Tenstorrent Blackhole `p150a` + AMD RX 7900 XTX), multi-channel Hermes-to-Antigravity orchestration (Telegram and Slack), per-VM custom OAuth 2.1 PKCE MCP servers (BYO-AI: Claude, Grokbot, Gemini, Cursor), and host-resilience tooling across isolated Proxmox LXC containers.
 
-- Live hardware, 50-model Artificial Analysis v2 benchmark tracker, and 12 optimization levers: [ai.duycao.xyz](https://ai.duycao.xyz/)
-- Daily-refreshed 191-model Tenstorrent Blackhole `p150a` catalog: [ai.duycao.xyz/tenstorrent/](https://ai.duycao.xyz/tenstorrent/)
-- Standalone single-device Blackhole TTNN port + custom L1 kernels: [muse-glimmer-1.5-p150a](https://github.com/duycaoxyz/muse-glimmer-1.5-p150a) (Meta `Muse-Glimmer-1.5-30B` + native 5-layer DFlash2, 512K context on 32 GB, 156.5 tok/s peak, 58.0 tok/s @ 16K, 28.8x LCP prefix TTFT, zero-overhead GGUF LoRA abliteration)
+- Live hardware, 51-model Artificial Analysis v2 benchmark tracker, and 12 optimization levers: [ai.duycao.xyz](https://ai.duycao.xyz/)
+- Daily-refreshed 278-model Tenstorrent Blackhole `p150a` catalog (669 HF repos): [ai.duycao.xyz/tenstorrent/](https://ai.duycao.xyz/tenstorrent/)
+- Standalone single-device Blackhole TTNN LLM + Vision runtime: [muse-glimmer-1.5-p150a](https://github.com/duycaoxyz/muse-glimmer-1.5-p150a) (`v11 Uncensored`: `Muse-Glimmer-1.5-30B` + native 5-layer DFlash2, 96-core Split-KV FlashGQA, `461.6 GB/s` `x_coop` matmul, 1M native context on 32 GB, `743.9 tok/s` `B=32` batched, continuous batching HTTP, on-demand 50L ViT-G/14 vision)
+- Standalone single-device Blackhole joint Video + Stereo Audio DiT runtime: [tt-hyperflow-h3-1p150](https://github.com/duycaoxyz/tt-hyperflow-h3-1p150) (`VideoRebirthAI/hyperflow-h3-flash`: 102 factored SVD projections in `14.53 GiB` `bfp8`, `PCC 0.9994-0.9999`, live 15 s `1024x576` 24 fps video + 32 kHz stereo audio)
 
 ## Live Inference Serving (Dec 2026: Phase 0 Dual-Card Layout)
 
